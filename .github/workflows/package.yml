@@ -17,6 +17,10 @@ on:
         description: "Create a NEW installation seed if no saved seed exists (iPadOS 27 only)"
         type: boolean
         default: false
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: main
       data_seed_url:
         description: "Optional original data.dbr URL for an existing installation; otherwise use the saved cache"
         type: string
@@ -154,6 +158,60 @@ jobs:
               raise SystemExit(f"freebsd checkout at {head}, expected {source['commit']}")
           print("freebsd pinned to", head)
           PYSTEP
+      - name: Extract proprietary files
+        run: python3 device/scripts/extract-files.py
+      - name: Fetch the Wi-Fi locked sources
+        run: python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
+      - name: Prepare root policies
+        if: inputs.os == '27'
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig sheng_ipados27_defconfig -D ../device --os 27
+          python3 - <<'PYSTEP'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+          ctx = Context(parser().parse_args(['build', 'kernel', '-D', '../device', '--os', '27']))
+          prepare(ctx, ['kernel'])
+          source = Ipsw(ctx)
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          policies = ctx.device / 'scripts/policies' / ctx.work.parent.name
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              image = source.disk_image(window['component'])
+              raw = runtime / (name + '.raw')
+              size = image_size(image)
+              with raw.open('wb') as output:
+                  for block in disk_blocks(image, size):
+                      output.write(block)
+              volume = ctx.board['root'][name.lower() + '_volume_uuid']
+              subprocess.run([sys.executable, 'scripts/make-root-policies.py',
+                              '--tree', str(ctx.tree), '--output', str(policies),
+                              '--window', '{}={}:{}'.format(name, raw, volume)], check=True)
+              raw.unlink(missing_ok=True)
+          PYSTEP
+      - name: Extend the Metal bridge patch for iOS
+        if: inputs.os == '27'
+        run: |
+          python3 - <<'PYSTEP'
+          import glob
+          from pathlib import Path
+          found = glob.glob('UniXNU/out/sheng/*/*/tree/drivers/AdrenoMetal/bridge/patches/0064-*.patch')
+          if len(found) != 1:
+              raise SystemExit(f'expected one 0064 patch under the tree, found {found}')
+          extra = Path('device/.github/patches/ios27-read-pages.diff').read_text()
+          target = Path(found[0])
+          text = target.read_text()
+          if extra.strip() in text:
+              print('0064 already carries the iOS read_pages guard')
+          else:
+              target.write_text(text.rstrip('\n') + '\n' + extra)
+              print('extended', target)
+          PYSTEP
       - name: package
         working-directory: device
         env:
@@ -183,6 +241,16 @@ jobs:
           path: |
             UniXNU/out/sheng/*/*/runtime/data.dbr
             UniXNU/out/sheng/*/*/runtime/inputs.json
+      - name: Upload prelink inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prelink-inputs
+          retention-days: 1
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/ipsw/24A446/kernelcache.decompressed
+            UniXNU/out/sheng/*/*/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
       - name: Build root storage
         if: inputs.os == '27'
         working-directory: UniXNU
@@ -202,9 +270,27 @@ jobs:
       - name: Compress the userdata root image
         if: inputs.os == '27'
         run: |
-          image=$(ls UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/userdata/userdata-root.img)
+          image=$(ls UniXNU/out/sheng/ipados-27.0.1-24A446/*/userdata/userdata-root.img)
           zstd -T0 -3 --sparse "$image" -o "${image}.zst"
           ls -lh "$image" "${image}.zst"
+      - name: Failure logs
+        if: failure()
+        run: |
+          for f in UniXNU/out/sheng/*/*/logs/*.log UniXNU/out/sheng/*/*/tree/build/adreno-metal-bridge/build-*.log; do
+            [ -f "$f" ] || continue
+            echo "===== $f"
+            tail -n 200 "$f"
+          done
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ inputs.os }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/sheng/*/*/logs/*.log
+            UniXNU/out/sheng/*/*/tree/build/adreno-metal-bridge/build-*.log
       - name: images
         uses: actions/upload-artifact@v4
         with:
