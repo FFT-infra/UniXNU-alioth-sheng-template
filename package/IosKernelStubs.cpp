@@ -31,3 +31,10 @@ volatile uint32_t vt_host_errors, vt_host_error_stage;
 void sheng_video_probe(void) {
 }
 }
+
+// FairPlay/SoftwareAES diagnostics (BootDiagExport.c, macOS profile): NativeAES.cpp defines these
+// counters for the macOS build. The iPadOS build links no SoftwareAES component, so the counters keep
+// their zero meaning and kern.unixnu_fairplay_diag reports no use.
+volatile uint32_t native_aes_registered, native_aes_fairplay_key_uses, native_aes_nonce_key_uses;
+volatile uint32_t native_aes_unsupported_key, native_aes_last_unsupported_selector;
+volatile uint32_t native_vmm_hide_hits;
