@@ -57,6 +57,17 @@ jobs:
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
+      - name: Raise the owned-memory cap for the 12 GB board
+        run: |
+          python3 - <<'PYSTEP'
+          from pathlib import Path
+          path = Path('UniXNU/scripts/unixnu/devicetree.py')
+          text = path.read_text()
+          text = text.replace('0x10000000 <= size <= 0x200000000', '0x10000000 <= size <= 0x400000000')
+          text = text.replace('Owned memory must be 256 MiB to 8 GiB in 2 MiB steps',
+                              'Owned memory must be 256 MiB to 16 GiB in 2 MiB steps')
+          path.write_text(text)
+          PYSTEP
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
