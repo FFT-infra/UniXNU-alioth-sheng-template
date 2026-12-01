@@ -44,8 +44,12 @@
 #include "BootSpringBoardProfile.h"
 extern void proc_name(int pid, char *buf, int size);   // bsd/sys/proc.h; the header itself clashes with the Mach types used here
 extern int proc_selfpid(void);
+extern void *IOMallocAligned(vm_size_t, vm_offset_t);   // the sampler buffers below are allocated before this file declares it
 #include "BootUiTraceDetails.h"
-static struct bt_entry samples[BT_MAX_THREADS];
+// Heap-allocated: the iPadOS 27 native __DATA hole before the first retained kext is 0x1e8000 bytes, and the
+// sampler's 0x4200-byte pass buffer plus the 0x8410-byte group buffer put the segment one 16 KiB page past it
+// (prelink: Native __DATA overlaps a retained segment). Allocated on the capture worker, never at interrupt.
+static struct bt_entry *samples;
 // Hot threads: the context-switch rate of each sampled thread between two snapshots, so a thread that is woken hundreds of times a second
 // shows even though every single stack sample finds it idle in mach_msg.
 // CPU rows: each thread's run time (user and system, xnu's recount) between two snapshots, so the threads that actually burn a frame's time
@@ -86,7 +90,7 @@ static struct bt_hotrow hot_draft[BT_ROLES][BT_HOT],hot_published[BT_ROLES][BT_H
 #define BT_TRAPPED 3
 static struct bt_hotrow trap_draft[BT_ROLES][BT_TRAPPED],trap_published[BT_ROLES][BT_TRAPPED];
 static struct bt_hotrow cpu_draft[BT_ROLES][BT_CPU],cpu_published[BT_ROLES][BT_CPU];
-static struct bt_groups draft,published;
+static struct bt_groups *draft,published;
 static unsigned trace_lock;
 static char draft_names[BT_ROLES][32],published_names[BT_ROLES][32];
 static unsigned draft_pid[BT_ROLES],published_pid[BT_ROLES],draft_slide[BT_ROLES],published_slide[BT_ROLES];
@@ -96,8 +100,14 @@ unsigned boot_ui_trace_ready,boot_ui_trace_groups,boot_ui_trace_threads,boot_ui_
 volatile unsigned boot_ui_trace_phase,boot_ui_trace_index;
 
 void boot_ui_trace_begin(void) {
+ if(!samples || !draft) {
+  const vm_size_t pass=sizeof(struct bt_entry)*BT_MAX_THREADS,groups=sizeof(struct bt_groups);
+  uint8_t *block=(uint8_t *)IOMallocAligned(pass+groups,16);
+  if(!block)return;
+  samples=(struct bt_entry *)block;draft=(struct bt_groups *)(block+pass);
+ }
  memset(draft_main,0,sizeof(draft_main));memset(hot_draft,0,sizeof(hot_draft));memset(trap_draft,0,sizeof(trap_draft));memset(cpu_draft,0,sizeof(cpu_draft));
- memset(&draft,0,sizeof(draft));memset(draft_pid,0,sizeof(draft_pid));
+ memset(draft,0,sizeof(*draft));memset(draft_pid,0,sizeof(draft_pid));
  memset(draft_slide,0,sizeof(draft_slide));memset(draft_names,0,sizeof(draft_names));
  draft_busy=0;draft_omitted=0;boot_ui_trace_phase=1;
 }
@@ -115,6 +125,7 @@ static void lookup_peer(struct bt_entry *e,ipc_space_t space) {
 }
 void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsigned slide) {
  if(!ml_get_interrupts_enabled()){++draft_busy;return;}
+ if(!samples || !draft){++draft_busy;return;}
  if(index<1 || index>BT_ROLES)return;
  unsigned role=index-1;
  draft_pid[role]=(unsigned)pid;draft_slide[role]=slide;
@@ -162,7 +173,7 @@ void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsi
    }
   }
   if(!samples[i].error)bt_walk(&samples[i],read_user,map);
-  bt_add(&draft,&samples[i]);
+  bt_add(draft,&samples[i]);
  }
  {
   // Rates against the previous snapshot of the same thread; the four hottest of the role are kept with their stacks.
@@ -227,8 +238,9 @@ void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsi
  vm_map_deallocate(map);boot_ui_trace_phase=1;
 }
 void boot_ui_trace_publish(void) {
+ if(!draft) { boot_ui_trace_phase=0; return; }
  if(!__atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE)) {
-  published=draft;memcpy(published_main,draft_main,sizeof(draft_main));memcpy(hot_published,hot_draft,sizeof(hot_draft));memcpy(trap_published,trap_draft,sizeof(trap_draft));memcpy(cpu_published,cpu_draft,sizeof(cpu_draft));memcpy(published_pid,draft_pid,sizeof(draft_pid));
+  published=*draft;memcpy(published_main,draft_main,sizeof(draft_main));memcpy(hot_published,hot_draft,sizeof(hot_draft));memcpy(trap_published,trap_draft,sizeof(trap_draft));memcpy(cpu_published,cpu_draft,sizeof(cpu_draft));memcpy(published_pid,draft_pid,sizeof(draft_pid));
   memcpy(published_slide,draft_slide,sizeof(draft_slide));memcpy(published_names,draft_names,sizeof(draft_names));
   published_busy=draft_busy;published_omitted=draft_omitted;
   __atomic_store_n(&trace_lock,0,__ATOMIC_RELEASE);
@@ -437,7 +449,6 @@ proc_t proc_find(int);
 int proc_rele(proc_t);
 task_t proc_task(proc_t);
 void proc_iterate(unsigned,int (*)(proc_t,void *),void *,int (*)(proc_t,void *),void *);
-void *IOMallocAligned(vm_size_t,vm_offset_t);
 #define CS_TARGETS 2
 #define CS_RING 262144   // BootDiagExport.c ClientRing
 struct cs_rec {uint64_t abs;int32_t pid;uint16_t state;int16_t pri;uint32_t cs;int32_t peer;uint64_t cpu,wait,frames[11];};
